@@ -283,7 +283,6 @@
     <div class="field"><label>Daily Litre (default)</label><input id="custLitre" type="number" step="0.5" placeholder="e.g. 1.5"></div>
     <div class="field"><label>Rate per Litre (Rs)</label><input id="custRate" type="number" placeholder="e.g. 240"></div>
     <div class="field"><label>Start Date (milk counts from this date)</label><input id="custStartDate" type="date"></div>
-    <div class="field"><label>Dahi Rate per KG (Rs, optional)</label><input id="custDahiRate" type="number" placeholder="e.g. 300"></div>
     <div class="sheet-actions">
       <button class="btn btn-ghost" id="custCancel">Cancel</button>
       <button class="btn btn-danger" id="custDelete" style="display:none;">Delete</button>
@@ -327,7 +326,8 @@
     <button class="add-btn" id="historyPaidToggle" style="margin-top:4px;">Mark as Paid</button>
     <div class="sheet-actions">
       <button class="btn btn-ghost" id="historyClose">Close</button>
-      <button class="btn btn-primary" id="historyDownload">Download Bill (Image)</button>
+      <button class="btn btn-primary" id="historyDownload">Download</button>
+      <button class="btn btn-primary" id="historyShare" style="background:#00B8A9;box-shadow:0 3px 0 0 #008F84;">Share</button>
     </div>
   </div>
 </div>
@@ -385,6 +385,12 @@ function monthKey(d){ return d.getFullYear()+"-"+String(d.getMonth()+1).padStart
 function todayISO(){ const t=new Date(); return t.getFullYear()+"-"+String(t.getMonth()+1).padStart(2,"0")+"-"+String(t.getDate()).padStart(2,"0"); }
 function daysInMonth(d){ return new Date(d.getFullYear(), d.getMonth()+1, 0).getDate(); }
 function isCurrentMonth(d){ return monthKey(d)===monthKey(new Date()); }
+function isFutureMonth(d){ return monthKey(d) > monthKey(new Date()); }
+function daysElapsedInMonth(mDate){
+  if(isFutureMonth(mDate)) return 0;
+  if(isCurrentMonth(mDate)) return new Date().getDate();
+  return daysInMonth(mDate);
+}
 function uid(){ return Math.random().toString(36).slice(2,9); }
 function fmtRs(n){ return "Rs "+Math.round(n).toLocaleString('en-IN'); }
 function initials(name){ return name.trim().split(/\s+/).map(w=>w[0]).slice(0,2).join('').toUpperCase(); }
@@ -445,8 +451,7 @@ async function saveSupplier(){ return await safeSet('supplierPayments', JSON.str
 
 function ensureMonthEntry(mKey, custId){
   if(!entries[mKey]) entries[mKey] = {};
-  if(!entries[mKey][custId]) entries[mKey][custId] = { overrides:{}, received:0, dahi:{}, paid:false };
-  if(entries[mKey][custId].dahi === undefined) entries[mKey][custId].dahi = {};
+  if(!entries[mKey][custId]) entries[mKey][custId] = { overrides:{}, received:0, paid:false };
   if(entries[mKey][custId].paid === undefined) entries[mKey][custId].paid = false;
   return entries[mKey][custId];
 }
@@ -455,13 +460,25 @@ function ensureMonthEntry(mKey, custId){
 function isBeforeStart(cust, dateStr){
   return !!(cust.startDate && dateStr < cust.startDate);
 }
+function getEffectiveValue(history, dateStr, fallback){
+  if(!history || history.length===0) return fallback;
+  let val = history[0].value;
+  for(const h of history){ if(h.from <= dateStr) val = h.value; else break; }
+  return val;
+}
+function effectiveDailyLitre(cust, dateStr){
+  return getEffectiveValue(cust.litreHistory, dateStr, Number(cust.dailyLitre)||0);
+}
+function effectiveRate(cust, dateStr){
+  return getEffectiveValue(cust.rateHistory, dateStr, Number(cust.rate)||0);
+}
 function litreForDate(cust, dateStr){
   if(isBeforeStart(cust, dateStr)) return 0;
   const mKey = dateStr.slice(0,7);
   const rec = entries[mKey] && entries[mKey][cust.id];
   const override = rec && rec.overrides ? rec.overrides[dateStr] : undefined;
   if(override !== undefined && override !== null) return Number(override);
-  return Number(cust.dailyLitre)||0;
+  return effectiveDailyLitre(cust, dateStr);
 }
 function litreForDay(cust, mDate, dayNum){
   const mKey = monthKey(mDate);
@@ -469,22 +486,19 @@ function litreForDay(cust, mDate, dayNum){
   return litreForDate(cust, dateStr);
 }
 function monthTotalsForCustomer(cust, mDate){
-  const totalDays = isCurrentMonth(mDate) ? new Date().getDate() : daysInMonth(mDate);
-  let litre = 0;
-  for(let d=1; d<=totalDays; d++){ litre += litreForDay(cust, mDate, d); }
-  const dahi = dahiTotalsForCustomer(cust, mDate);
-  return {litre, amount: litre * (Number(cust.rate)||0) + dahi.amount, dahiQty: dahi.qty, dahiAmount: dahi.amount};
-}
-function dahiTotalsForCustomer(cust, mDate){
+  const totalDays = daysElapsedInMonth(mDate);
+  let litre = 0, amount = 0;
   const mKey = monthKey(mDate);
-  const rec = entries[mKey] && entries[mKey][cust.id];
-  const dahiMap = rec && rec.dahi ? rec.dahi : {};
-  let qty = 0;
-  Object.values(dahiMap).forEach(v=> qty += Number(v)||0);
-  return { qty, amount: qty * (Number(cust.dahiRate)||0) };
+  for(let d=1; d<=totalDays; d++){
+    const dateStr = mKey+"-"+String(d).padStart(2,"0");
+    const l = litreForDate(cust, dateStr);
+    litre += l;
+    amount += l * effectiveRate(cust, dateStr);
+  }
+  return {litre, amount};
 }
 function countOffDays(cust, mDate){
-  const totalDays = isCurrentMonth(mDate) ? new Date().getDate() : daysInMonth(mDate);
+  const totalDays = daysElapsedInMonth(mDate);
   let count = 0;
   for(let d=1; d<=totalDays; d++){
     const mKey = monthKey(mDate);
@@ -560,11 +574,10 @@ function renderCustomers(){
   el.innerHTML = filtered.map(c=>{
     const t = monthTotalsForCustomer(c, viewMonth);
     const paid = isPaid(c, viewMonth);
-    const dahiLine = t.dahiQty>0 ? ` · Dahi ${t.dahiQty.toFixed(1)}kg` : '';
     return `<div class="customer-card">
       <div class="who" data-id="${c.id}">
         <div class="avatar" style="background:${avatarColor(c.id)};">${initials(c.name)}</div>
-        <div class="who-text"><div class="name">${escapeHtml(c.name)}</div><div class="sub">${t.litre.toFixed(1)} L this month${dahiLine} · ${fmtRs(t.amount)} <span style="color:${paid?'var(--green)':'var(--red)'};font-weight:700;">${paid?'· Paid':'· Unpaid'}</span></div></div>
+        <div class="who-text"><div class="name">${escapeHtml(c.name)}</div><div class="sub">${t.litre.toFixed(1)} L this month · ${fmtRs(t.amount)} <span style="color:${paid?'var(--green)':'var(--red)'};font-weight:700;">${paid?'· Paid':'· Unpaid'}</span></div></div>
       </div>
       <div class="edit-dot" data-edit="${c.id}">⋮</div>
     </div>`;
@@ -689,6 +702,7 @@ document.getElementById('importFileInput').addEventListener('change', (e)=>{
 });
 
 /* ============ CUSTOMER MODAL ============ */
+let editingCustomerOriginalStartDate = '';
 function openCustomerModal(id){
   editingCustomerId = id||null;
   const del = document.getElementById('custDelete');
@@ -699,7 +713,8 @@ function openCustomerModal(id){
     document.getElementById('custLitre').value = c.dailyLitre;
     document.getElementById('custRate').value = c.rate;
     document.getElementById('custStartDate').value = c.startDate || '';
-    document.getElementById('custDahiRate').value = c.dahiRate || '';
+    editingCustomerOriginalStartDate = c.startDate || '';
+
     del.style.display = 'block';
   } else {
     document.getElementById('custModalTitle').textContent = "New Customer";
@@ -707,7 +722,7 @@ function openCustomerModal(id){
     document.getElementById('custLitre').value = '';
     document.getElementById('custRate').value = '';
     document.getElementById('custStartDate').value = todayISO();
-    document.getElementById('custDahiRate').value = '';
+
     del.style.display = 'none';
   }
   document.getElementById('customerModal').classList.add('show');
@@ -718,16 +733,41 @@ document.getElementById('custSave').addEventListener('click', async ()=>{
   const name = document.getElementById('custName').value.trim();
   const litre = parseFloat(document.getElementById('custLitre').value);
   const rate = parseFloat(document.getElementById('custRate').value);
-  const startDate = document.getElementById('custStartDate').value || todayISO();
-  const dahiRateRaw = document.getElementById('custDahiRate').value;
-  const dahiRate = dahiRateRaw ? parseFloat(dahiRateRaw) : 0;
+  const startDateFieldVal = document.getElementById('custStartDate').value; // '' if left blank
+
   if(!name || isNaN(litre) || isNaN(rate)){ alert('Please fill all fields correctly.'); return; }
   const btn = document.getElementById('custSave'); btn.disabled = true; btn.textContent='Saving...';
+  function recordHistoryChange(history, newValue, effectiveFrom){
+    if(!history) history = [];
+    const existing = history.find(h=>h.from===effectiveFrom);
+    if(existing){ existing.value = newValue; } else { history.push({from: effectiveFrom, value: newValue}); }
+    history.sort((a,b)=> a.from < b.from ? -1 : (a.from > b.from ? 1 : 0));
+    return history;
+  }
   if(editingCustomerId){
     const c = customers.find(x=>x.id===editingCustomerId);
-    c.name=name; c.dailyLitre=litre; c.rate=rate; c.startDate=startDate; c.dahiRate=dahiRate;
+    const todayStr = todayISO();
+    if(!c.litreHistory) c.litreHistory = [{from:'0000-01-01', value: Number(c.dailyLitre)||0}];
+    if(!c.rateHistory) c.rateHistory = [{from:'0000-01-01', value: Number(c.rate)||0}];
+    if(Number(c.dailyLitre) !== litre){ c.litreHistory = recordHistoryChange(c.litreHistory, litre, todayStr); }
+    if(Number(c.rate) !== rate){ c.rateHistory = recordHistoryChange(c.rateHistory, rate, todayStr); }
+    // Only change the start date if the user actually touched the field.
+    // Leaving it as-is (blank, for a customer that never had one) must NOT
+    // default to today — that would wipe out their past months' history.
+    c.name=name; c.dailyLitre=litre; c.rate=rate;
+    if(startDateFieldVal){
+      c.startDate = startDateFieldVal;
+    } else if(editingCustomerOriginalStartDate){
+      // Field had a date before and the user deliberately cleared it -> remove the restriction.
+      delete c.startDate;
+    }
   } else {
-    customers.push({id:uid(), name, dailyLitre:litre, rate, startDate, dahiRate});
+    const startDate = startDateFieldVal || todayISO();
+    customers.push({
+      id:uid(), name, dailyLitre:litre, rate, startDate,
+      litreHistory:[{from: startDate, value: litre}],
+      rateHistory:[{from: startDate, value: rate}]
+    });
   }
   const ok = await saveCustomers();
   btn.disabled = false; btn.textContent='Save';
@@ -831,25 +871,21 @@ function openHistoryModal(custId){
   const c = customers.find(x=>x.id===custId);
   document.getElementById('historyTitle').textContent = c.name+" - Full Month";
   document.getElementById('historyMonthLabel').textContent = MONTH_NAMES[viewMonth.getMonth()]+" "+viewMonth.getFullYear();
-  const days = isCurrentMonth(viewMonth) ? new Date().getDate() : daysInMonth(viewMonth);
+  const days = daysElapsedInMonth(viewMonth);
   let rows = '';
-  let totalLitre = 0;
+  let totalLitre = 0, totalAmount = 0;
   for(let d=1; d<=days; d++){
     const mKey = monthKey(viewMonth);
     const dateStr = mKey+"-"+String(d).padStart(2,"0");
     if(isBeforeStart(c, dateStr)){ rows += `<tr><td>Day ${d}</td><td>—</td></tr>`; continue; }
     const litre = litreForDay(c, viewMonth, d);
     totalLitre += litre;
+    totalAmount += litre * effectiveRate(c, dateStr);
     const off = litre===0;
     rows += `<tr class="${off?'off':''}"><td>Day ${d}</td><td>${off? 'Off' : litre+' L'}</td></tr>`;
   }
-  const totalAmount = totalLitre * (Number(c.rate)||0);
-  const dahi = dahiTotalsForCustomer(c, viewMonth);
   rows += `<tr class="day-total-row"><td>Total Litre</td><td>${totalLitre.toFixed(1)} L</td></tr>`;
-  if(dahi.qty>0){
-    rows += `<tr class="day-total-row"><td>Dahi</td><td>${dahi.qty.toFixed(1)} kg / ${fmtRs(dahi.amount)}</td></tr>`;
-  }
-  rows += `<tr class="day-total-row"><td>Total Bill</td><td>${fmtRs(totalAmount+dahi.amount)}</td></tr>`;
+  rows += `<tr class="day-total-row"><td>Total Bill</td><td>${fmtRs(totalAmount)}</td></tr>`;
   document.getElementById('historyTable').innerHTML = rows;
   const paidBtn = document.getElementById('historyPaidToggle');
   const paid = isPaid(c, viewMonth);
@@ -866,18 +902,19 @@ document.getElementById('historyPaidToggle').addEventListener('click', async ()=
   if(ok){ openHistoryModal(historyCustomerId); render(); }
 });
 
-document.getElementById('historyDownload').addEventListener('click', async ()=>{
+async function generateBillCanvas(){
   const c = customers.find(x=>x.id===historyCustomerId);
-  const days = isCurrentMonth(viewMonth) ? new Date().getDate() : daysInMonth(viewMonth);
-  let totalLitre = 0;
+  const days = daysElapsedInMonth(viewMonth);
+  let totalLitre = 0, totalAmount = 0;
   let rowsHtml = '';
   for(let d=1; d<=days; d++){
+    const mKey = monthKey(viewMonth);
+    const dateStr = mKey+"-"+String(d).padStart(2,"0");
     const litre = litreForDay(c, viewMonth, d);
     totalLitre += litre;
+    totalAmount += litre * effectiveRate(c, dateStr);
     rowsHtml += `<tr><td>Day ${d}</td><td>${litre===0?'Off':litre+' L'}</td></tr>`;
   }
-  const totalAmount = totalLitre * (Number(c.rate)||0);
-  const dahi = dahiTotalsForCustomer(c, viewMonth);
   const paid = isPaid(c, viewMonth);
 
   const billDiv = document.getElementById('billCanvas');
@@ -886,8 +923,7 @@ document.getElementById('historyDownload').addEventListener('click', async ()=>{
     <div class="bsub">${MONTH_NAMES[viewMonth.getMonth()]} ${viewMonth.getFullYear()} · Rate: Rs ${c.rate}/L</div>
     <table>${rowsHtml}
       <tr class="bill-total"><td>Total Litre</td><td>${totalLitre.toFixed(1)} L</td></tr>
-      ${dahi.qty>0 ? `<tr class="bill-total"><td>Dahi</td><td>${dahi.qty.toFixed(1)} kg / ${fmtRs(dahi.amount)}</td></tr>` : ''}
-      <tr class="bill-total"><td>Total Bill</td><td>${fmtRs(totalAmount+dahi.amount)}</td></tr>
+      <tr class="bill-total"><td>Total Bill</td><td>${fmtRs(totalAmount)}</td></tr>
     </table>
     <div style="margin-top:10px;font-weight:700;color:${paid?'#00B8A9':'#FF6B6B'};">${paid?'✓ PAID':'UNPAID'}</div>
     <div class="bill-footer">
@@ -896,17 +932,49 @@ document.getElementById('historyDownload').addEventListener('click', async ()=>{
     </div>
   </div>`;
 
+  const canvas = await html2canvas(document.getElementById('billInner'), {scale:2, backgroundColor:'#ffffff'});
+  billDiv.innerHTML = '';
+  return {canvas, customerName: c.name};
+}
+
+document.getElementById('historyDownload').addEventListener('click', async ()=>{
   try{
-    const canvas = await html2canvas(document.getElementById('billInner'), {scale:2, backgroundColor:'#ffffff'});
+    const {canvas, customerName} = await generateBillCanvas();
     const link = document.createElement('a');
-    link.download = c.name.replace(/\s+/g,'_')+'_'+MONTH_NAMES[viewMonth.getMonth()]+'_'+viewMonth.getFullYear()+'.png';
+    link.download = customerName.replace(/\s+/g,'_')+'_'+MONTH_NAMES[viewMonth.getMonth()]+'_'+viewMonth.getFullYear()+'.png';
     link.href = canvas.toDataURL('image/png');
     link.click();
   }catch(e){
     alert('Could not generate image. Please try again.');
     console.error(e);
   }
-  billDiv.innerHTML = '';
+});
+
+document.getElementById('historyShare').addEventListener('click', async ()=>{
+  try{
+    const {canvas, customerName} = await generateBillCanvas();
+    const fileName = customerName.replace(/\s+/g,'_')+'_'+MONTH_NAMES[viewMonth.getMonth()]+'_'+viewMonth.getFullYear()+'.png';
+    canvas.toBlob(async (blob)=>{
+      if(!blob){ alert('Could not generate bill image.'); return; }
+      const file = new File([blob], fileName, {type:'image/png'});
+      if(navigator.canShare && navigator.canShare({files:[file]})){
+        try{
+          await navigator.share({files:[file], title: customerName+' Bill', text: customerName+' - '+MONTH_NAMES[viewMonth.getMonth()]+' '+viewMonth.getFullYear()+' bill'});
+        }catch(shareErr){
+          if(shareErr.name !== 'AbortError') console.error(shareErr);
+        }
+      } else {
+        const link = document.createElement('a');
+        link.download = fileName;
+        link.href = URL.createObjectURL(blob);
+        link.click();
+        alert('Sharing is not supported on this browser — the bill image was downloaded instead. You can share it manually from your gallery.');
+      }
+    }, 'image/png');
+  }catch(e){
+    alert('Could not generate image. Please try again.');
+    console.error(e);
+  }
 });
 
 /* ============ VOICE INPUT ============ */
@@ -949,16 +1017,17 @@ async function handleCommand(text, reporter, clearFn){
     const systemPrompt = `You are a milk delivery ledger assistant. The user will speak in Roman Urdu/Hindi or English. Customer names: ${JSON.stringify(names)}. Today's date is ${todayStr} (YYYY-MM-DD), current viewing month is ${monthKey(viewMonth)}.
 From the user's command, output ONLY raw JSON, no other text:
 {
-  "action": "set_litre" | "extra_litre" | "off" | "received_payment" | "supplier_payment" | "query_date" | "dahi_order" | "count_off_days" | "unknown",
+  "action": "set_litre" | "extra_litre" | "off" | "received_payment" | "supplier_payment" | "query_date" | "count_off_days" | "chat",
   "customer": "<closest matching name from the list, or null>",
   "litre": <number or null>,
   "amount": <number or null (Rs)>,
   "date": "<YYYY-MM-DD, the EXACT date the action applies to>",
   "month": "<YYYY-MM, only for count_off_days if user names a specific month, else null>",
-  "note": "<optional note>"
+  "note": "<optional note>",
+  "reply": "<only for action:chat — your natural conversational reply, in the same language/style the user used (Roman Urdu/Hindi or English)>"
 }
 CRITICAL DATE RULE — read carefully:
-- ALWAYS resolve and output a "date" field for EVERY action that touches a specific day (set_litre, extra_litre, off, query_date, dahi_order). Never leave it null for these.
+- ALWAYS resolve and output a "date" field for EVERY action that touches a specific day (set_litre, extra_litre, off, query_date). Never leave it null for these.
 - If the user explicitly mentions a date/day/month in ANY form ("10 August", "August 10", "10th August", "1 August 2026", "20 August", etc.), resolve it to that EXACT date in YYYY-MM-DD using the CURRENT viewing month/year (${monthKey(viewMonth)}) unless the user stated a different month or year. Do NOT default to today when a date is mentioned.
 - If the user says "aaj" / "today" or mentions no date at all, use today's date (${todayStr}).
 - If the user says "kal" (yesterday), resolve to the day before today.
@@ -973,16 +1042,15 @@ Action rules:
 - "received_payment": money collected from customer, e.g. "Sajad se 5000 wasool kiye"
 - "supplier_payment": money paid to milk supplier, e.g. "Supplier ko 3000 diye"
 - "query_date": user asks how much milk went on a specific date, e.g. "Sajad ka 20 August ko kitna doodh gaya tha"
-- "dahi_order": user says a customer ordered/received dahi (yogurt), e.g. "Faisal ko aaj 1 kg dahi do", "Sajad ka 2 kg dahi gaya" -> litre field holds the KG amount
 - "count_off_days": user asks how many off/nagha days a customer had, e.g. "Faisal ke kitne naghe hain", "August mein Faisal ke kitne naghe the"
+- "chat": ANYTHING that isn't one of the above data actions — greetings ("hi", "kya haal hai"), general questions, small talk, asking for help/advice, or anything ambiguous/unclear. For "chat", have a normal warm conversation like a helpful assistant would — answer questions, chat naturally, ask for clarification if needed — and put your full reply in the "reply" field. Never leave the person with just an error; if you're not sure what they mean, "chat" with a clarifying question instead of failing.
 - If customer name isn't exact, match to closest name in the list (tolerate spelling differences).
-- If unclear, use action:"unknown".
 Only raw JSON, no markdown fences.`;
 
     const response = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
-      body: JSON.stringify({ model: "claude-haiku-4-5-20251001", max_tokens: 300, system: systemPrompt, messages: [{ role: "user", content: text }] })
+      body: JSON.stringify({ model: "claude-haiku-4-5-20251001", max_tokens: 500, system: systemPrompt, messages: [{ role: "user", content: text }] })
     });
     if(!response.ok){
       const errBody = await response.json().catch(()=>({}));
@@ -1061,23 +1129,15 @@ async function applyParsedCommand(p, reporter, clearFn){
     const litre = litreForDate(c, dateStr);
     reporter(`${c.name} — ${dateStr}: ${litre===0?'Off day':litre+' L'}`, 'ok');
     clearFn();
-  } else if(p.action==='dahi_order'){
-    const c = findCustomer(p.customer);
-    if(!c || p.litre==null){ reporter('Could not identify customer or dahi quantity', 'err'); return; }
-    const targetDate = p.date || todayISO();
-    const mKey = targetDate.slice(0,7);
-    const rec = ensureMonthEntry(mKey, c.id);
-    const prevQty = rec.dahi[targetDate];
-    rec.dahi[targetDate] = (Number(rec.dahi[targetDate])||0) + Number(p.litre);
-    const ok = await saveEntries();
-    if(ok){ reporter(`✓ ${c.name} - ${p.litre}kg dahi added for ${targetDate}`, 'ok'); clearFn(); render(); }
-    else { if(prevQty===undefined) delete rec.dahi[targetDate]; else rec.dahi[targetDate]=prevQty; }
   } else if(p.action==='count_off_days'){
     const c = findCustomer(p.customer);
     if(!c){ reporter('Could not identify customer', 'err'); return; }
     const targetMonthDate = p.month ? new Date(p.month+'-01') : viewMonth;
     const count = countOffDays(c, targetMonthDate);
     reporter(`${c.name} — ${MONTH_NAMES[targetMonthDate.getMonth()]} ${targetMonthDate.getFullYear()}: ${count} off day(s)`, 'ok');
+    clearFn();
+  } else if(p.action==='chat'){
+    reporter(p.reply || "...", 'ok');
     clearFn();
   } else {
     reporter('Could not understand that command. Try: "Faisal ka doodh aaj 2 litre hai"', 'err');

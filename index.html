@@ -282,7 +282,6 @@
     <div class="field"><label>Name</label><input id="custName" type="text" placeholder="e.g. Faisal"></div>
     <div class="field"><label>Daily Litre (default)</label><input id="custLitre" type="number" step="0.5" placeholder="e.g. 1.5"></div>
     <div class="field"><label>Rate per Litre (Rs)</label><input id="custRate" type="number" placeholder="e.g. 240"></div>
-    <div class="field"><label>Start Date (milk counts from this date)</label><input id="custStartDate" type="date"></div>
     <div class="sheet-actions">
       <button class="btn btn-ghost" id="custCancel">Cancel</button>
       <button class="btn btn-danger" id="custDelete" style="display:none;">Delete</button>
@@ -457,9 +456,6 @@ function ensureMonthEntry(mKey, custId){
 }
 
 /* ============ CALCULATIONS ============ */
-function isBeforeStart(cust, dateStr){
-  return !!(cust.startDate && dateStr < cust.startDate);
-}
 function getEffectiveValue(history, dateStr, fallback){
   if(!history || history.length===0) return fallback;
   let val = history[0].value;
@@ -473,7 +469,6 @@ function effectiveRate(cust, dateStr){
   return getEffectiveValue(cust.rateHistory, dateStr, Number(cust.rate)||0);
 }
 function litreForDate(cust, dateStr){
-  if(isBeforeStart(cust, dateStr)) return 0;
   const mKey = dateStr.slice(0,7);
   const rec = entries[mKey] && entries[mKey][cust.id];
   const override = rec && rec.overrides ? rec.overrides[dateStr] : undefined;
@@ -502,8 +497,6 @@ function countOffDays(cust, mDate){
   let count = 0;
   for(let d=1; d<=totalDays; d++){
     const mKey = monthKey(mDate);
-    const dateStr = mKey+"-"+String(d).padStart(2,"0");
-    if(isBeforeStart(cust, dateStr)) continue;
     if(litreForDay(cust, mDate, d)===0) count++;
   }
   return count;
@@ -702,7 +695,6 @@ document.getElementById('importFileInput').addEventListener('change', (e)=>{
 });
 
 /* ============ CUSTOMER MODAL ============ */
-let editingCustomerOriginalStartDate = '';
 function openCustomerModal(id){
   editingCustomerId = id||null;
   const del = document.getElementById('custDelete');
@@ -712,17 +704,12 @@ function openCustomerModal(id){
     document.getElementById('custName').value = c.name;
     document.getElementById('custLitre').value = c.dailyLitre;
     document.getElementById('custRate').value = c.rate;
-    document.getElementById('custStartDate').value = c.startDate || '';
-    editingCustomerOriginalStartDate = c.startDate || '';
-
     del.style.display = 'block';
   } else {
     document.getElementById('custModalTitle').textContent = "New Customer";
     document.getElementById('custName').value = '';
     document.getElementById('custLitre').value = '';
     document.getElementById('custRate').value = '';
-    document.getElementById('custStartDate').value = todayISO();
-
     del.style.display = 'none';
   }
   document.getElementById('customerModal').classList.add('show');
@@ -733,7 +720,6 @@ document.getElementById('custSave').addEventListener('click', async ()=>{
   const name = document.getElementById('custName').value.trim();
   const litre = parseFloat(document.getElementById('custLitre').value);
   const rate = parseFloat(document.getElementById('custRate').value);
-  const startDateFieldVal = document.getElementById('custStartDate').value; // '' if left blank
 
   if(!name || isNaN(litre) || isNaN(rate)){ alert('Please fill all fields correctly.'); return; }
   const btn = document.getElementById('custSave'); btn.disabled = true; btn.textContent='Saving...';
@@ -751,22 +737,13 @@ document.getElementById('custSave').addEventListener('click', async ()=>{
     if(!c.rateHistory) c.rateHistory = [{from:'0000-01-01', value: Number(c.rate)||0}];
     if(Number(c.dailyLitre) !== litre){ c.litreHistory = recordHistoryChange(c.litreHistory, litre, todayStr); }
     if(Number(c.rate) !== rate){ c.rateHistory = recordHistoryChange(c.rateHistory, rate, todayStr); }
-    // Only change the start date if the user actually touched the field.
-    // Leaving it as-is (blank, for a customer that never had one) must NOT
-    // default to today — that would wipe out their past months' history.
     c.name=name; c.dailyLitre=litre; c.rate=rate;
-    if(startDateFieldVal){
-      c.startDate = startDateFieldVal;
-    } else if(editingCustomerOriginalStartDate){
-      // Field had a date before and the user deliberately cleared it -> remove the restriction.
-      delete c.startDate;
-    }
   } else {
-    const startDate = startDateFieldVal || todayISO();
+    const todayStr = todayISO();
     customers.push({
-      id:uid(), name, dailyLitre:litre, rate, startDate,
-      litreHistory:[{from: startDate, value: litre}],
-      rateHistory:[{from: startDate, value: rate}]
+      id:uid(), name, dailyLitre:litre, rate,
+      litreHistory:[{from: todayStr, value: litre}],
+      rateHistory:[{from: todayStr, value: rate}]
     });
   }
   const ok = await saveCustomers();
@@ -877,7 +854,6 @@ function openHistoryModal(custId){
   for(let d=1; d<=days; d++){
     const mKey = monthKey(viewMonth);
     const dateStr = mKey+"-"+String(d).padStart(2,"0");
-    if(isBeforeStart(c, dateStr)){ rows += `<tr><td>Day ${d}</td><td>—</td></tr>`; continue; }
     const litre = litreForDay(c, viewMonth, d);
     totalLitre += litre;
     totalAmount += litre * effectiveRate(c, dateStr);

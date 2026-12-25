@@ -282,6 +282,9 @@
     <div class="field"><label>Name</label><input id="custName" type="text" placeholder="e.g. Faisal"></div>
     <div class="field"><label>Daily Litre (default)</label><input id="custLitre" type="number" step="0.5" placeholder="e.g. 1.5"></div>
     <div class="field"><label>Rate per Litre (Rs)</label><input id="custRate" type="number" placeholder="e.g. 240"></div>
+    <div class="field"><label>Start Date</label><input id="custStart" type="date"></div>
+    <div class="field" id="custFromField"><label>Litre/Rate change applies from</label><input id="custFrom" type="date"></div>
+    <div class="field"><label>Opening Previous Balance (Rs, optional)</label><input id="custOpening" type="number" placeholder="0"></div>
     <div class="sheet-actions">
       <button class="btn btn-ghost" id="custCancel">Cancel</button>
       <button class="btn btn-danger" id="custDelete" style="display:none;">Delete</button>
@@ -322,6 +325,8 @@
     <h3 id="historyTitle">Customer History</h3>
     <div id="historyMonthLabel" class="hint" style="margin-top:-6px;"></div>
     <table class="day-table" id="historyTable"></table>
+    <div class="field"><label>Received this month (Rs)</label><input id="historyReceived" type="number" min="0"></div>
+    <button class="add-btn" id="historyReceivedSave">Save Received Amount</button>
     <button class="add-btn" id="historyPaidToggle" style="margin-top:4px;">Mark as Paid</button>
     <div class="sheet-actions">
       <button class="btn btn-ghost" id="historyClose">Close</button>
@@ -435,6 +440,8 @@ async function loadAll(){
   profileName = (await safeGet('profileName', false)) || '';
   const bd = await safeGet('bankDetails', false); bankDetails = bd ? JSON.parse(bd) : {};
 
+  ledgerStart = (await safeGet('ledgerStart', false)) || '';
+
   if(customers.length===0){
     customers = [
       {id: uid(), name:"Faisal", dailyLitre:1.5, rate:240},
@@ -443,6 +450,7 @@ async function loadAll(){
     ];
     await safeSet('customers', JSON.stringify(customers), true);
   }
+  await migrate();
 }
 async function saveCustomers(){ return await safeSet('customers', JSON.stringify(customers), true); }
 async function saveEntries(){ return await safeSet('entries', JSON.stringify(entries), true); }
@@ -468,11 +476,22 @@ function effectiveDailyLitre(cust, dateStr){
 function effectiveRate(cust, dateStr){
   return getEffectiveValue(cust.rateHistory, dateStr, Number(cust.rate)||0);
 }
+function isActiveOn(cust, dateStr){
+  if(cust.startDate && dateStr < cust.startDate) return false;
+  return !(cust.stops||[]).some(s=> dateStr >= s.from && (!s.to || dateStr <= s.to));
+}
+function isStopped(cust){ return (cust.stops||[]).some(s=>!s.to); }
+function shiftDate(dateStr, n){
+  const [y,m,d] = dateStr.split('-').map(Number); const x = new Date(y, m-1, d+n);
+  return monthKey(x)+"-"+String(x.getDate()).padStart(2,"0");
+}
 function litreForDate(cust, dateStr){
   const mKey = dateStr.slice(0,7);
   const rec = entries[mKey] && entries[mKey][cust.id];
   const override = rec && rec.overrides ? rec.overrides[dateStr] : undefined;
+  if(rec && rec.final) return Number(rec.final.days[dateStr]||0);
   if(override !== undefined && override !== null) return Number(override);
+  if(!isActiveOn(cust, dateStr)) return 0;
   return effectiveDailyLitre(cust, dateStr);
 }
 function litreForDay(cust, mDate, dayNum){
@@ -480,38 +499,108 @@ function litreForDay(cust, mDate, dayNum){
   const dateStr = mKey+"-"+String(dayNum).padStart(2,"0");
   return litreForDate(cust, dateStr);
 }
-function monthTotalsForCustomer(cust, mDate){
+function computeMonth(cust, mDate){
   const totalDays = daysElapsedInMonth(mDate);
-  let litre = 0, amount = 0;
   const mKey = monthKey(mDate);
+  let litre = 0, amount = 0; const days = {}, rates = [];
   for(let d=1; d<=totalDays; d++){
     const dateStr = mKey+"-"+String(d).padStart(2,"0");
     const l = litreForDate(cust, dateStr);
-    litre += l;
-    amount += l * effectiveRate(cust, dateStr);
+    const r = effectiveRate(cust, dateStr);
+    days[dateStr] = l; litre += l; amount += l * r;
+    if(l>0 && !rates.includes(r)) rates.push(r);
   }
-  return {litre, amount};
+  return {litre, amount, days, rates};
+}
+function monthTotalsForCustomer(cust, mDate){
+  const rec = entries[monthKey(mDate)] && entries[monthKey(mDate)][cust.id];
+  return rec && rec.final ? rec.final : computeMonth(cust, mDate);
 }
 function countOffDays(cust, mDate){
   const totalDays = daysElapsedInMonth(mDate);
+  const mKey = monthKey(mDate);
   let count = 0;
   for(let d=1; d<=totalDays; d++){
-    const mKey = monthKey(mDate);
-    if(litreForDay(cust, mDate, d)===0) count++;
+    const dateStr = mKey+"-"+String(d).padStart(2,"0");
+    if((isActiveOn(cust, dateStr) || litreForDate(cust, dateStr)>0) && litreForDate(cust, dateStr)===0) count++;
   }
   return count;
 }
+
+/* ============ MONTH LOCK + PREVIOUS BALANCE ============ */
+let ledgerStart = ''; // first month from which balances are carried forward
+function nextMonthKey(k){ const [y,m]=k.split('-').map(Number); return monthKey(new Date(y, m, 1)); }
+function keyToDate(k){ const [y,m]=k.split('-').map(Number); return new Date(y, m-1, 1); }
+function freezePastMonths(){
+  const nowKey = monthKey(new Date()); let changed = false;
+  customers.forEach(c=>{
+    if(!c.startDate) return;
+    for(let k=c.startDate.slice(0,7); k<nowKey; k=nextMonthKey(k)){
+      const rec = ensureMonthEntry(k, c.id);
+      if(!rec.final){ rec.final = computeMonth(c, keyToDate(k)); changed = true; }
+    }
+  });
+  if(changed) saveEntries();
+}
+async function migrate(){
+  if(!ledgerStart || !(await safeGet('ledgerV2', false))){
+    const p = new Date(); p.setDate(1); p.setMonth(p.getMonth()-1);
+    ledgerStart = monthKey(p);
+    await safeSet('ledgerStart', ledgerStart, false);
+    await safeSet('ledgerV2', '1', false);
+  }
+  let changed = false;
+  customers.forEach(c=>{
+    if(c.startDate) return;
+    const known = [];
+    (c.litreHistory||[]).forEach(h=>{ if(h.from>'0000-01-01') known.push(h.from.slice(0,7)); });
+    Object.keys(entries).forEach(k=>{ if(entries[k][c.id]) known.push(k); });
+    // Added after history existed: earliest record. Older customers: earliest entry, else this month.
+    known.sort();
+    c.startDate = (known[0] || monthKey(new Date())) + '-01';
+    changed = true;
+  });
+  if(changed) await saveCustomers();
+  freezePastMonths();
+}
+function monthBalance(cust, mDate){
+  const target = monthKey(mDate);
+  const get = k => (entries[k] && entries[k][cust.id]) || {};
+  let previous = Number(cust.opening)||0;
+  const nowKey = monthKey(new Date());
+  for(let k=ledgerStart; k && k<target && k<=nowKey; k=nextMonthKey(k)){
+    const rec = get(k);
+    let got = Number(rec.received)||0;
+    const amt = Math.round(monthTotalsForCustomer(cust, keyToDate(k)).amount);
+    if(rec.paid && got < amt) got = amt; // marked paid in the old app
+    previous += amt - got;
+  }
+  if(target < ledgerStart) previous = 0;
+  const current = Math.round(monthTotalsForCustomer(cust, mDate).amount);
+  const rec = get(target);
+  const received = Number(rec.received)||0;
+  let due = previous + current - received;
+  if(rec.paid && received === 0) due = 0; // old "paid" mark without an amount
+  return {previous, current, received, due};
+}
 function isPaid(cust, mDate){
-  const mKey = monthKey(mDate);
-  const rec = entries[mKey] && entries[mKey][cust.id];
-  return !!(rec && rec.paid);
+  const b = monthBalance(cust, mDate);
+  return b.due <= 0 && (b.current>0 || b.previous!==0 || b.received>0);
 }
 async function setPaidStatus(custId, mDate, paidVal){
-  const mKey = monthKey(mDate);
-  const rec = ensureMonthEntry(mKey, custId);
-  rec.paid = paidVal;
+  const c = customers.find(x=>x.id===custId);
+  const rec = ensureMonthEntry(monthKey(mDate), custId);
+  if(paidVal){
+    const due = Math.max(0, monthBalance(c, mDate).due);
+    rec.autoPaid = due;
+    rec.received = (Number(rec.received)||0) + due;
+  } else {
+    rec.received = Math.max(0, (Number(rec.received)||0) - (Number(rec.autoPaid)||0));
+    rec.autoPaid = 0; rec.paid = false;
+  }
   return await saveEntries();
 }
+function balanceText(n){ return n<0 ? 'Advance '+fmtRs(-n) : fmtRs(n); }
 function monthGrandTotals(mDate){
   let litre=0, amount=0;
   customers.forEach(c=>{ const t = monthTotalsForCustomer(c, mDate); litre+=t.litre; amount+=t.amount; });
@@ -529,6 +618,7 @@ function monthSupplierExpense(mDate){
 
 /* ============ RENDER ============ */
 function render(){
+  freezePastMonths();
   document.getElementById('profileGreet').textContent = profileName || 'Guest';
   document.getElementById('todayLabel').textContent = "Today, "+new Date().toLocaleDateString('en-GB',{day:'numeric',month:'long'});
   document.getElementById('monthLabel').textContent = MONTH_NAMES[viewMonth.getMonth()]+" "+viewMonth.getFullYear();
@@ -544,7 +634,7 @@ function renderToday(){
   const el = document.getElementById('todayList');
   if(customers.length===0){ el.innerHTML = '<div class="empty-state">No customers yet. Add one from the Customers tab.</div>'; return; }
   const dayNum = new Date().getDate();
-  el.innerHTML = customers.map(c=>{
+  el.innerHTML = customers.filter(c=>isActiveOn(c, todayISO()) || litreForDate(c, todayISO())>0).map(c=>{
     const litre = litreForDay(c, new Date(), dayNum);
     const isOff = litre===0;
     return `<div class="customer-card">
@@ -561,7 +651,8 @@ function renderToday(){
 let customerSearchTerm = '';
 function renderCustomers(){
   const el = document.getElementById('customerList');
-  const filtered = customerSearchTerm ? customers.filter(c=>c.name.toLowerCase().includes(customerSearchTerm.toLowerCase())) : customers;
+  const shown = customers.filter(c=>!c.onlyMonth || c.onlyMonth===monthKey(viewMonth) || monthBalance(c, viewMonth).due!==0);
+  const filtered = customerSearchTerm ? shown.filter(c=>c.name.toLowerCase().includes(customerSearchTerm.toLowerCase())) : shown;
   if(customers.length===0){ el.innerHTML = '<div class="empty-state">No customers added yet.</div>'; return; }
   if(filtered.length===0){ el.innerHTML = '<div class="empty-state">No customer matches your search.</div>'; return; }
   el.innerHTML = filtered.map(c=>{
@@ -570,7 +661,7 @@ function renderCustomers(){
     return `<div class="customer-card">
       <div class="who" data-id="${c.id}">
         <div class="avatar" style="background:${avatarColor(c.id)};">${initials(c.name)}</div>
-        <div class="who-text"><div class="name">${escapeHtml(c.name)}</div><div class="sub">${t.litre.toFixed(1)} L this month · ${fmtRs(t.amount)} <span style="color:${paid?'var(--green)':'var(--red)'};font-weight:700;">${paid?'· Paid':'· Unpaid'}</span></div></div>
+        <div class="who-text"><div class="name">${escapeHtml(c.name)}</div><div class="sub">${t.litre.toFixed(1)} L this month · ${fmtRs(t.amount)} · Due ${balanceText(monthBalance(c, viewMonth).due)}${isStopped(c)?' · Stopped':''} <span style="color:${paid?'var(--green)':'var(--red)'};font-weight:700;">${paid?'· Paid':'· Unpaid'}</span></div></div>
       </div>
       <div class="edit-dot" data-edit="${c.id}">⋮</div>
     </div>`;
@@ -647,7 +738,7 @@ document.getElementById('exportBtn').addEventListener('click', ()=>{
   const backup = {
     exportedAt: new Date().toISOString(),
     customers, entries, supplierPayments,
-    profileName, bankDetails
+    profileName, bankDetails, ledgerStart
   };
   const blob = new Blob([JSON.stringify(backup, null, 2)], {type:'application/json'});
   const url = URL.createObjectURL(blob);
@@ -676,12 +767,15 @@ document.getElementById('importFileInput').addEventListener('change', (e)=>{
       supplierPayments = data.supplierPayments || {};
       if(data.bankDetails) bankDetails = data.bankDetails;
       if(data.profileName) profileName = data.profileName;
+      ledgerStart = data.ledgerStart || '';
+      await safeSet('ledgerStart', ledgerStart, false);
       const ok1 = await saveCustomers();
       const ok2 = await saveEntries();
       const ok3 = await saveSupplier();
       const ok4 = await safeSet('profileName', profileName, false);
       const ok5 = await safeSet('bankDetails', JSON.stringify(bankDetails), false);
       if(ok1 && ok2 && ok3 && ok4 && ok5){
+        await migrate();
         alert('Backup restored successfully!');
         document.getElementById('settingsModal').classList.remove('show');
         render();
@@ -705,6 +799,7 @@ function openCustomerModal(id){
     document.getElementById('custLitre').value = c.dailyLitre;
     document.getElementById('custRate').value = c.rate;
     del.style.display = 'block';
+    del.textContent = isStopped(c) ? 'Restart' : 'Stop';
   } else {
     document.getElementById('custModalTitle').textContent = "New Customer";
     document.getElementById('custName').value = '';
@@ -712,6 +807,29 @@ function openCustomerModal(id){
     document.getElementById('custRate').value = '';
     del.style.display = 'none';
   }
+  const cur = id ? customers.find(x=>x.id===id) : null;
+  document.getElementById('custStart').value = cur ? cur.startDate : todayISO();
+  document.getElementById('custOpening').value = cur && cur.opening ? cur.opening : '';
+  const from = document.getElementById('custFrom');
+  from.min = monthKey(new Date())+'-01'; from.value = todayISO();
+  document.getElementById('custFromField').style.display = id ? '' : 'none';
+  const past = monthKey(viewMonth) < monthKey(new Date());
+  if(past){
+    const label = MONTH_NAMES[viewMonth.getMonth()]+' '+viewMonth.getFullYear();
+    document.getElementById('custModalTitle').textContent = (id?'Edit - ':'New Customer - ')+label+' (purana mahina)';
+    if(cur){
+      const t = monthTotalsForCustomer(cur, viewMonth);
+      const used = Object.values(t.days).filter(v=>v>0);
+      if(used.length) document.getElementById('custLitre').value = used[used.length-1];
+      if(t.rates.length) document.getElementById('custRate').value = t.rates[t.rates.length-1];
+      del.style.display = cur.onlyMonth===monthKey(viewMonth) ? 'block' : 'none';
+      if(cur.onlyMonth) del.textContent = 'Delete';
+    } else {
+      document.getElementById('custStart').value = monthKey(viewMonth)+'-01';
+    }
+    document.getElementById('custFromField').style.display = 'none';
+  }
+  document.getElementById('custStart').parentElement.style.display = past && cur ? 'none' : '';
   document.getElementById('customerModal').classList.add('show');
 }
 document.getElementById('addCustomerBtn').addEventListener('click', ()=>openCustomerModal(null));
@@ -730,21 +848,56 @@ document.getElementById('custSave').addEventListener('click', async ()=>{
     history.sort((a,b)=> a.from < b.from ? -1 : (a.from > b.from ? 1 : 0));
     return history;
   }
-  if(editingCustomerId){
+  freezePastMonths();
+  const start = document.getElementById('custStart').value || todayISO();
+  const opening = parseFloat(document.getElementById('custOpening').value) || 0;
+  const vKey = monthKey(viewMonth), nowKey = monthKey(new Date());
+  if(editingCustomerId && vKey < nowKey){
     const c = customers.find(x=>x.id===editingCustomerId);
-    const todayStr = todayISO();
+    const rec = ensureMonthEntry(vKey, c.id);
+    const old = monthTotalsForCustomer(c, viewMonth);
+    const used = Object.values(old.days).filter(v=>v>0);
+    const oldLitre = used.length ? used[used.length-1] : null;
+    const oldRate = old.rates.length ? old.rates[old.rates.length-1] : null;
+    const days = {};
+    for(let d=1; d<=daysInMonth(viewMonth); d++){
+      const ds = vKey+'-'+String(d).padStart(2,'0'), was = Number(old.days[ds]||0);
+      if(!used.length) days[ds] = litre;               // was not in this month before
+      else if(litre!==oldLitre && was>0) days[ds] = litre; // off days stay off
+      else days[ds] = was;
+    }
+    const total = Object.values(days).reduce((a,b)=>a+b,0);
+    if(total!==old.litre || rate!==oldRate){
+      const amount = rate!==oldRate ? total*rate : old.amount + (total-old.litre)*rate;
+      rec.final = {litre:total, amount, days, rates: rate!==oldRate ? [rate] : old.rates};
+      await saveEntries();
+    }
+    c.name = name; c.opening = opening;
+  } else if(editingCustomerId){
+    const c = customers.find(x=>x.id===editingCustomerId);
+    let from = document.getElementById('custFrom').value || todayISO();
+    const monthStart = monthKey(new Date())+'-01';
+    if(from < monthStart) from = monthStart; // closed months never change
     if(!c.litreHistory) c.litreHistory = [{from:'0000-01-01', value: Number(c.dailyLitre)||0}];
     if(!c.rateHistory) c.rateHistory = [{from:'0000-01-01', value: Number(c.rate)||0}];
-    if(Number(c.dailyLitre) !== litre){ c.litreHistory = recordHistoryChange(c.litreHistory, litre, todayStr); }
-    if(Number(c.rate) !== rate){ c.rateHistory = recordHistoryChange(c.rateHistory, rate, todayStr); }
-    c.name=name; c.dailyLitre=litre; c.rate=rate;
+    if(Number(c.dailyLitre) !== litre){ c.litreHistory = recordHistoryChange(c.litreHistory, litre, from); }
+    if(Number(c.rate) !== rate){ c.rateHistory = recordHistoryChange(c.rateHistory, rate, from); }
+    c.name=name; c.startDate=start; c.opening=opening;
+    c.dailyLitre = effectiveDailyLitre({litreHistory:c.litreHistory}, todayISO());
+    c.rate = effectiveRate({rateHistory:c.rateHistory}, todayISO());
   } else {
-    const todayStr = todayISO();
     customers.push({
-      id:uid(), name, dailyLitre:litre, rate,
-      litreHistory:[{from: todayStr, value: litre}],
-      rateHistory:[{from: todayStr, value: rate}]
+      id:uid(), name, dailyLitre:litre, rate, startDate:start, opening,
+      litreHistory:[{from: start, value: litre}],
+      rateHistory:[{from: start, value: rate}]
     });
+    if(vKey < nowKey){
+      const n = customers[customers.length-1];
+      if(n.startDate.slice(0,7)!==vKey){ n.startDate = vKey+'-01'; n.litreHistory[0].from = n.rateHistory[0].from = n.startDate; }
+      n.stops = [{from: nextMonthKey(vKey)+'-01', to:null}];
+      n.onlyMonth = vKey;
+      freezePastMonths();
+    }
   }
   const ok = await saveCustomers();
   btn.disabled = false; btn.textContent='Save';
@@ -752,11 +905,31 @@ document.getElementById('custSave').addEventListener('click', async ()=>{
 });
 document.getElementById('custDelete').addEventListener('click', async ()=>{
   if(!editingCustomerId) return;
-  if(!confirm('Delete this customer?')) return;
-  const backup = customers;
-  customers = customers.filter(x=>x.id!==editingCustomerId);
+  const c = customers.find(x=>x.id===editingCustomerId);
+  const today = todayISO();
+  if(c.onlyMonth && c.onlyMonth===monthKey(viewMonth)){
+    if(!confirm('Delete this customer and its record?')) return;
+    customers = customers.filter(x=>x.id!==c.id);
+    Object.values(entries).forEach(m=>delete m[c.id]);
+    if(await saveCustomers() && await saveEntries()){ document.getElementById('customerModal').classList.remove('show'); render(); }
+    return;
+  }
+  // a customer added by mistake today, with no records, can be removed completely
+  if(c.startDate===today && !Object.values(entries).some(m=>m[c.id]) && confirm('Added by mistake? OK = delete completely')){
+    customers = customers.filter(x=>x.id!==c.id);
+    if(await saveCustomers()){ document.getElementById('customerModal').classList.remove('show'); render(); }
+    return;
+  }
+  if(!c.stops) c.stops = [];
+  if(isStopped(c)){
+    if(!confirm('Restart delivery from today?')) return;
+    c.stops.find(x=>!x.to).to = shiftDate(today, -1);
+  } else {
+    if(!confirm('Stop delivery from tomorrow? Old records and balance stay saved.')) return;
+    c.stops.push({from: shiftDate(today, 1), to: null});
+  }
   const ok = await saveCustomers();
-  if(!ok){ customers = backup; return; }
+  if(!ok) return;
   document.getElementById('customerModal').classList.remove('show');
   render();
 });
@@ -782,10 +955,27 @@ async function setTodayLitre(custId, litre){
   rec.overrides[todayISO()] = litre;
   return await saveEntries();
 }
-async function setLitreForDate(custId, dateStr, litre){
+function applyDay(custId, dateStr, litre){
+  freezePastMonths();
   const mKey = dateStr.slice(0,7);
   const rec = ensureMonthEntry(mKey, custId);
   rec.overrides[dateStr] = litre;
+  if(mKey >= monthKey(new Date())) return;
+  const c = customers.find(x=>x.id===custId);
+  const old = rec.final; delete rec.final;
+  const next = computeMonth(c, keyToDate(mKey));
+  if(old){
+    const was = Number(old.days[dateStr]||0);
+    const r = old.rates.length ? old.rates[old.rates.length-1] : effectiveRate(c, dateStr);
+    next.days = Object.assign({}, old.days, {[dateStr]: litre});
+    next.litre = old.litre - was + litre; next.amount = old.amount + (litre - was) * r;
+    next.rates = old.rates.length ? old.rates : [r];
+  }
+  rec.final = next;
+}
+async function setLitreForDate(custId, dateStr, litre){
+  if(dateStr.slice(0,7) < monthKey(new Date()) && !confirm('Pichla mahina: '+dateStr+' ko badalna hai?')){ setStatus('Cancelled','err'); return false; }
+  applyDay(custId, dateStr, litre);
   return await saveEntries();
 }
 
@@ -850,18 +1040,21 @@ function openHistoryModal(custId){
   document.getElementById('historyMonthLabel').textContent = MONTH_NAMES[viewMonth.getMonth()]+" "+viewMonth.getFullYear();
   const days = daysElapsedInMonth(viewMonth);
   let rows = '';
-  let totalLitre = 0, totalAmount = 0;
+  let totalLitre = 0;
   for(let d=1; d<=days; d++){
-    const mKey = monthKey(viewMonth);
-    const dateStr = mKey+"-"+String(d).padStart(2,"0");
+    const dateStr = monthKey(viewMonth)+"-"+String(d).padStart(2,"0");
     const litre = litreForDay(c, viewMonth, d);
-    totalLitre += litre;
-    totalAmount += litre * effectiveRate(c, dateStr);
     const off = litre===0;
-    rows += `<tr class="${off?'off':''}"><td>Day ${d}</td><td>${off? 'Off' : litre+' L'}</td></tr>`;
+    rows += `<tr class="${off?'off':''}" data-date="${dateStr}"><td>Day ${d}</td><td>${off? (isActiveOn(c,dateStr)?'Off':'—') : litre+' L'}</td></tr>`;
   }
+  const t = monthTotalsForCustomer(c, viewMonth), bal = monthBalance(c, viewMonth);
+  totalLitre = t.litre;
   rows += `<tr class="day-total-row"><td>Total Litre</td><td>${totalLitre.toFixed(1)} L</td></tr>`;
-  rows += `<tr class="day-total-row"><td>Total Bill</td><td>${fmtRs(totalAmount)}</td></tr>`;
+  rows += `<tr class="day-total-row"><td>This Month</td><td>${fmtRs(bal.current)}</td></tr>`;
+  rows += `<tr class="day-total-row"><td>Previous Balance</td><td>${balanceText(bal.previous)}</td></tr>`;
+  rows += `<tr class="day-total-row"><td>Received</td><td>${fmtRs(bal.received)}</td></tr>`;
+  rows += `<tr class="day-total-row"><td>Total Due</td><td>${balanceText(bal.due)}</td></tr>`;
+  document.getElementById('historyReceived').value = bal.received;
   document.getElementById('historyTable').innerHTML = rows;
   const paidBtn = document.getElementById('historyPaidToggle');
   const paid = isPaid(c, viewMonth);
@@ -870,6 +1063,19 @@ function openHistoryModal(custId){
   paidBtn.style.borderColor = paid ? 'var(--green)' : 'var(--border)';
   document.getElementById('historyModal').classList.add('show');
 }
+document.getElementById('historyReceivedSave').addEventListener('click', async ()=>{
+  const val = parseFloat(document.getElementById('historyReceived').value);
+  if(isNaN(val) || val<0){ alert('Please enter a valid amount'); return; }
+  const rec = ensureMonthEntry(monthKey(viewMonth), historyCustomerId);
+  rec.received = val; rec.autoPaid = 0; rec.paid = false;
+  if(await saveEntries()){ openHistoryModal(historyCustomerId); render(); }
+});
+document.getElementById('historyTable').addEventListener('click', async (ev)=>{
+  const row = ev.target.closest('tr[data-date]'); if(!row) return;
+  const v = prompt(row.dataset.date+' ka doodh (0 = nagha)');
+  if(v===null || v.trim()==='' || !(Number(v)>=0)) return;
+  if(await setLitreForDate(historyCustomerId, row.dataset.date, Number(v))){ openHistoryModal(historyCustomerId); render(); }
+});
 document.getElementById('historyClose').addEventListener('click', ()=>document.getElementById('historyModal').classList.remove('show'));
 document.getElementById('historyPaidToggle').addEventListener('click', async ()=>{
   const c = customers.find(x=>x.id===historyCustomerId);
@@ -881,25 +1087,30 @@ document.getElementById('historyPaidToggle').addEventListener('click', async ()=
 async function generateBillCanvas(){
   const c = customers.find(x=>x.id===historyCustomerId);
   const days = daysElapsedInMonth(viewMonth);
-  let totalLitre = 0, totalAmount = 0;
   let rowsHtml = '';
   for(let d=1; d<=days; d++){
-    const mKey = monthKey(viewMonth);
-    const dateStr = mKey+"-"+String(d).padStart(2,"0");
+    const dateStr = monthKey(viewMonth)+"-"+String(d).padStart(2,"0");
     const litre = litreForDay(c, viewMonth, d);
-    totalLitre += litre;
-    totalAmount += litre * effectiveRate(c, dateStr);
-    rowsHtml += `<tr><td>Day ${d}</td><td>${litre===0?'Off':litre+' L'}</td></tr>`;
+    rowsHtml += `<tr><td>Day ${d}</td><td>${litre===0?(isActiveOn(c,dateStr)?'Off':'—'):litre+' L'}</td></tr>`;
   }
+  const t = monthTotalsForCustomer(c, viewMonth), bal = monthBalance(c, viewMonth);
+  const totalLitre = t.litre;
+  const rateText = (t.rates && t.rates.length ? t.rates : [effectiveRate(c, monthKey(viewMonth)+'-01')]).map(r=>'Rs '+r).join(' / ');
   const paid = isPaid(c, viewMonth);
 
   const billDiv = document.getElementById('billCanvas');
   billDiv.innerHTML = `<div class="bill-sheet" id="billInner">
     <h2>${escapeHtml(c.name)}</h2>
-    <div class="bsub">${MONTH_NAMES[viewMonth.getMonth()]} ${viewMonth.getFullYear()} · Rate: Rs ${c.rate}/L</div>
+    <div class="bsub">${MONTH_NAMES[viewMonth.getMonth()]} ${viewMonth.getFullYear()} · Rate: ${rateText}/L</div>
+    <div style="border:2px solid #222;border-radius:8px;padding:8px 10px;margin-bottom:10px;color:#222;">
+      <div style="display:flex;justify-content:space-between;"><span>This Month</span><b>${fmtRs(bal.current)}</b></div>
+      <div style="display:flex;justify-content:space-between;color:#c0392b;"><span>${bal.previous<0?'Advance':'Previous Balance'}</span><b>${fmtRs(Math.abs(bal.previous))}</b></div>
+      <div style="display:flex;justify-content:space-between;"><span>Received</span><b>${fmtRs(bal.received)}</b></div>
+      <div style="display:flex;justify-content:space-between;border-top:1px solid #222;margin-top:4px;padding-top:4px;font-size:1.15em;"><b>${bal.due<0?'Advance Balance':'Total Due'}</b><b>${fmtRs(Math.abs(bal.due))}</b></div>
+    </div>
     <table>${rowsHtml}
       <tr class="bill-total"><td>Total Litre</td><td>${totalLitre.toFixed(1)} L</td></tr>
-      <tr class="bill-total"><td>Total Bill</td><td>${fmtRs(totalAmount)}</td></tr>
+      <tr class="bill-total"><td>This Month</td><td>${fmtRs(bal.current)}</td></tr>
     </table>
     <div style="margin-top:10px;font-weight:700;color:${paid?'#00B8A9':'#FF6B6B'};">${paid?'✓ PAID':'UNPAID'}</div>
     <div class="bill-footer">
@@ -1190,6 +1401,183 @@ chatMicBtn.addEventListener('click', ()=>{
 
 /* ============ INIT ============ */
 (async function init(){ await loadAll(); await loadChatHistory(); render(); })();
+</script>
+<style>
+#callScreen{position:fixed;inset:0;z-index:999;background:#0f1014;color:#fff;display:none;flex-direction:column;padding:14px;gap:10px;box-sizing:border-box}
+#callScreen.show{display:flex}
+#callCam{width:100%;height:30vh;object-fit:cover;border-radius:16px;background:#2a2c33;transform:scaleX(-1)}
+#agentTile{background:#2a2c33;border-radius:16px;padding:16px;text-align:center;border:2px solid transparent}
+#agentTile.talk{border-color:#8ab4ff}
+#agentDot{width:76px;height:76px;border-radius:50%;margin:0 auto 8px;background:linear-gradient(150deg,#6C5CE7,#00B8A9);display:flex;align-items:center;justify-content:center;font-size:34px}
+#agentTile.talk #agentDot{animation:pulse 1s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(138,180,255,.8)}100%{box-shadow:0 0 0 18px rgba(138,180,255,0)}}
+#callLog{flex:1;overflow:auto;font-size:15px;line-height:1.5}
+#callConfirm{display:none;background:#fff;color:#111;border-radius:14px;padding:12px}
+#callScreen button{border:0;border-radius:30px;padding:13px 18px;font-size:16px;background:#34363f;color:#fff}
+#callStart{position:fixed;left:16px;bottom:20px;z-index:50;border:0;border-radius:30px;padding:14px 18px;background:#00B8A9;color:#fff;font-weight:700}
+</style>
+<button id="callStart">📞 Call Agent</button>
+<div id="callScreen">
+  <video id="callCam" autoplay muted playsinline></video>
+  <div id="agentTile"><div id="agentDot">🥛</div><b>Hisaab Agent</b><div id="callState"></div></div>
+  <div id="callLog"></div>
+  <div id="callConfirm"><div id="callConfirmText"></div><div style="display:flex;gap:8px;margin-top:8px"><button id="callYes" style="background:#00875f">Haan</button><button id="callNo" style="background:#c0392b">Nahi</button></div></div>
+  <div style="display:flex;gap:8px"><input id="callText" placeholder="Ya yahan likhein..." style="flex:1;border-radius:20px;border:0;padding:10px 14px"><button id="callSend">➤</button></div>
+  <div style="display:flex;justify-content:space-around"><button id="callCamBtn">📷</button><button id="callMic">🎤</button><button id="callEnd" style="background:#e5484d">📵 End</button></div>
+</div>
+<script>
+(function(){
+const $=id=>document.getElementById(id);
+let on=false, muted=false, busy=false, speaking=false, stream=null, rec=null, msgs=[], pending=null;
+const state=t=>$('callState').textContent=t;
+function log(who,text){ const d=document.createElement('div'); d.innerHTML='<b>'+who+':</b> '+escapeHtml(text); $('callLog').appendChild(d); $('callLog').scrollTop=1e9; }
+
+function listen(){
+  if(!on||muted||busy||speaking||rec) return;
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){ state('Voice support nahi, likh kar poochein'); return; }
+  rec=new SR(); rec.lang='ur-PK';
+  rec.onresult=e=>heard(e.results[0][0].transcript);
+  rec.onerror=e=>{ if(e.error==='not-allowed'){ muted=true; state('Mic ki ijazat dein'); } };
+  rec.onend=()=>{ rec=null; setTimeout(listen,400); };
+  state('Sun raha hoon...'); try{ rec.start(); }catch(e){ rec=null; }
+}
+function hush(){ if(rec){ rec.onend=null; rec.abort(); rec=null; } }
+function say(text){
+  log('Agent',text);
+  return new Promise(res=>{
+    if(!window.speechSynthesis||!on) return res();
+    hush(); speaking=true; $('agentTile').classList.add('talk'); state('Bol raha hoon...');
+    const u=new SpeechSynthesisUtterance(text);
+    const v=speechSynthesis.getVoices();
+    const voice=v.find(x=>/^ur/i.test(x.lang))||v.find(x=>/^hi/i.test(x.lang));
+    if(voice){ u.voice=voice; u.lang=voice.lang; } else u.lang='ur-PK';
+    let done=false; const end=()=>{ if(done) return; done=true; speaking=false; $('agentTile').classList.remove('talk'); res(); };
+    u.onend=end; u.onerror=end; setTimeout(end, 3000+text.length*120);
+    speechSynthesis.cancel(); speechSynthesis.speak(u);
+  });
+}
+function ask(text){
+  return new Promise(res=>{
+    $('callConfirmText').textContent=text; $('callConfirm').style.display='block';
+    pending=ok=>{ pending=null; $('callConfirm').style.display='none'; res(ok); };
+    say(text+' Haan ya nahi?').then(()=>{ busy=false; listen(); });
+  }).then(ok=>{ busy=true; hush(); return ok; });
+}
+$('callYes').onclick=()=>pending&&pending(true);
+$('callNo').onclick=()=>pending&&pending(false);
+
+function summary(){
+  const now=new Date(), nowKey=monthKey(now), prev=keyToDate(nowKey); prev.setMonth(prev.getMonth()-1);
+  const off=(c,m)=>{ const t=monthTotalsForCustomer(c,m); return Object.keys(t.days||{}).filter(d=>t.days[d]===0).map(d=>+d.slice(8)); };
+  const info=(c,m)=>Object.assign({litre:monthTotalsForCustomer(c,m).litre, naghaDates:off(c,m)}, monthBalance(c,m));
+  return JSON.stringify({today:todayISO(), thisMonth:nowKey,
+    supplierPaidThisMonth:monthSupplierExpense(now), receivedThisMonth:monthIncomeReceived(now),
+    customers:customers.map(c=>({id:c.id,name:c.name,dailyLitre:c.dailyLitre,rate:c.rate,stopped:isStopped(c),
+      todayLitre:litreForDate(c,todayISO()), current:info(c,now), lastMonth:info(c,prev)}))});
+}
+const S={type:'string'}, N={type:'number'};
+const tool=(name,description,props,required)=>({name,description,input_schema:{type:'object',properties:props,required}});
+const TOOLS=[
+ tool('set_litre','Set the total litres delivered for every day from "from" to "to" (same date for one day). 0 = nagha. Past dates change only that month.',{customer_id:S,from:S,to:S,litre:N},['customer_id','from','to','litre']),
+ tool('change_daily','Change the regular daily litre and/or rate from a date in the current month onwards.',{customer_id:S,litre:N,rate:N,from:S},['customer_id','from']),
+ tool('add_payment','Money received from a customer. month is YYYY-MM, normally the current month.',{customer_id:S,amount:N,month:S},['customer_id','amount','month']),
+ tool('supplier_payment','Money paid to the milk supplier today.',{amount:N,note:S},['amount']),
+ tool('add_customer','Add a new regular customer starting on a date in the current month or later.',{name:S,litre:N,rate:N,start:S},['name','litre','rate','start']),
+ tool('open_bill','Open a customer bill so the user can share or download it. Ends the call.',{customer_id:S,month:S},['customer_id','month'])
+];
+const isDate=d=>/^\d{4}-\d{2}-\d{2}$/.test(d||'');
+async function run(name,a){
+  const c=customers.find(x=>x.id===a.customer_id);
+  const nowKey=monthKey(new Date());
+  if(['set_litre','change_daily','add_payment','open_bill'].includes(name)&&!c) return 'Error: customer not found';
+  if(name==='open_bill'){ viewMonth=keyToDate(a.month||nowKey); render(); endCall(); openHistoryModal(c.id); return 'opened'; }
+  let q, act;
+  if(name==='set_litre'){
+    if(!isDate(a.from)||!isDate(a.to)||a.to<a.from||!(a.litre>=0)) return 'Error: bad dates or litre';
+    const list=[]; for(let d=a.from; d<=a.to; d=shiftDate(d,1)){ list.push(d); if(list.length>62) return 'Error: range too long'; }
+    q=c.name+', '+a.from+(a.to!==a.from?' se '+a.to+' tak ('+list.length+' din)':'')+': '+(a.litre===0?'nagha':a.litre+' litre')+(a.from.slice(0,7)<nowKey?' (pichla mahina)':'')+'. Laga doon?';
+    act=async()=>{ for(const d of list) applyDay(c.id,d,a.litre); return await saveEntries(); };
+  } else if(name==='change_daily'){
+    if(!isDate(a.from)||a.from.slice(0,7)<nowKey) return 'Error: only current month onwards; use set_litre for past days';
+    if(!(a.litre>0)&&!(a.rate>0)) return 'Error: give litre or rate';
+    q=c.name+': '+a.from+' se '+(a.litre>0?a.litre+' litre ':'')+(a.rate>0?'rate Rs '+a.rate:'')+'. Badal doon?';
+    act=async()=>{ freezePastMonths();
+      for(const [k,h,v] of [['dailyLitre','litreHistory',a.litre],['rate','rateHistory',a.rate]]){
+        if(!(v>0)) continue;
+        if(!c[h]) c[h]=[{from:'0000-01-01',value:Number(c[k])||0}];
+        c[h]=c[h].filter(x=>x.from!==a.from).concat({from:a.from,value:v}).sort((x,y)=>x.from<y.from?-1:1);
+        c[k]=getEffectiveValue(c[h],todayISO(),c[k]);
+      }
+      return await saveCustomers(); };
+  } else if(name==='add_payment'){
+    if(!(a.amount>0)||!/^\d{4}-\d{2}$/.test(a.month||'')||a.month>nowKey) return 'Error: bad amount or month';
+    q=c.name+' se Rs '+a.amount+' wasool ('+a.month+'). Likh doon?';
+    act=async()=>{ const r=ensureMonthEntry(a.month,c.id); r.received=(Number(r.received)||0)+a.amount; return await saveEntries(); };
+  } else if(name==='supplier_payment'){
+    if(!(a.amount>0)) return 'Error: bad amount';
+    q='Supplier ko Rs '+a.amount+' diye. Likh doon?';
+    act=async()=>{ (supplierPayments[nowKey]=supplierPayments[nowKey]||[]).push({id:uid(),date:todayISO(),amount:a.amount,note:a.note||'Supplier payment'}); return await saveSupplier(); };
+  } else if(name==='add_customer'){
+    if(!a.name||!(a.litre>0)||!(a.rate>0)||!isDate(a.start)||a.start.slice(0,7)<nowKey) return 'Error: need name, litre, rate, start date (current month or later)';
+    q='Naya customer '+a.name+', '+a.litre+' litre, rate '+a.rate+', '+a.start+' se. Add karun?';
+    act=async()=>{ customers.push({id:uid(),name:a.name,dailyLitre:a.litre,rate:a.rate,startDate:a.start,litreHistory:[{from:a.start,value:a.litre}],rateHistory:[{from:a.start,value:a.rate}]}); return await saveCustomers(); };
+  } else return 'Error: unknown tool';
+  if(!await ask(q)) return 'User said no. Nothing was changed.';
+  const ok=await act(); render(); return ok?'Saved.':'Save failed.';
+}
+async function api(){
+  const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',
+    headers:{'Content-Type':'application/json','x-api-key':apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
+    body:JSON.stringify({model:'claude-haiku-4-5-20251001',max_tokens:800,tools:TOOLS,messages:msgs,
+      system:'You are the voice assistant of a milk delivery business on a live call. Talk naturally like a helpful colleague, in simple Urdu written in Urdu script so it can be spoken aloud (if a Urdu voice is missing the user still reads it). Keep answers to one to three short sentences. Use only the data below; if something is not recorded, say so. Never claim something was saved unless a tool result says Saved. If a name matches more than one customer or is unclear, ask. The app itself asks for confirmation, so call the tool directly. Balance fields: previous = unpaid from earlier months, due = total still to pay, negative = advance. DATA: '+summary()})});
+  if(!r.ok) throw new Error('API '+r.status);
+  return r.json();
+}
+async function heard(text){
+  if(pending){
+    if(/\b(nahi|nai|no|cancel)\b|نہیں|نہ کرو|नहीं/i.test(text)){ log('Aap',text); pending(false); }
+    else if(/\b(haan|han|ji|yes|ok|theek)\b|ہاں|جی|ٹھیک|हाँ|जी/i.test(text)){ log('Aap',text); pending(true); }
+    return;
+  }
+  if(busy||!text.trim()) return;
+  if(!apiKey){ await say('Pehle Settings mein API key daalein.'); return; }
+  busy=true; hush(); log('Aap',text); state('Soch raha hoon...');
+  const start=msgs.length;
+  msgs.push({role:'user',content:text});
+  try{
+    for(let i=0;i<5&&on;i++){
+      const data=await api();
+      msgs.push({role:'assistant',content:data.content});
+      const words=data.content.filter(b=>b.type==='text').map(b=>b.text).join(' ').trim();
+      const calls=data.content.filter(b=>b.type==='tool_use');
+      if(words) await say(words);
+      if(!calls.length) break;
+      const results=[];
+      for(const t of calls) results.push({type:'tool_result',tool_use_id:t.id,content:on?await run(t.name,t.input):'Call ended'});
+      msgs.push({role:'user',content:results});
+    }
+  }catch(e){ console.error(e); msgs.length=start; if(on) await say('Maazrat, jawab nahi aa saka. Internet aur API key check karein.'); }
+  busy=false; listen();
+}
+async function camera(){
+  if(stream){ stream.getTracks().forEach(t=>t.stop()); stream=null; $('callCam').srcObject=null; return; }
+  try{ stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}}); if(!on){ camera(); return; } $('callCam').srcObject=stream; }catch(e){ stream=null; }
+}
+function endCall(){
+  on=false; hush(); if(window.speechSynthesis) speechSynthesis.cancel(); if(pending) pending(false);
+  if(stream) camera(); $('callScreen').classList.remove('show');
+}
+$('callStart').onclick=async()=>{
+  on=true; muted=false; busy=true; msgs=[]; $('callLog').innerHTML=''; $('callScreen').classList.add('show'); camera();
+  await say('Assalam o alaikum. Batayein, kya poochna hai?'); busy=false; listen();
+};
+$('callEnd').onclick=endCall;
+$('callCamBtn').onclick=camera;
+$('callMic').onclick=()=>{ muted=!muted; $('callMic').textContent=muted?'🔇':'🎤'; if(muted){ hush(); state('Mic band'); } else listen(); };
+const send=()=>{ const t=$('callText').value; $('callText').value=''; heard(t); };
+$('callSend').onclick=send; $('callText').onkeydown=e=>{ if(e.key==='Enter') send(); };
+})();
 </script>
 </body>
 </html>

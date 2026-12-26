@@ -1423,7 +1423,7 @@ chatMicBtn.addEventListener('click', ()=>{
   <div id="callLog"></div>
   <div id="callConfirm"><div id="callConfirmText"></div><div style="display:flex;gap:8px;margin-top:8px"><button id="callYes" style="background:#00875f">Haan</button><button id="callNo" style="background:#c0392b">Nahi</button></div></div>
   <div style="display:flex;gap:8px"><input id="callText" placeholder="Ya yahan likhein..." style="flex:1;border-radius:20px;border:0;padding:10px 14px"><button id="callSend">➤</button></div>
-  <div style="display:flex;justify-content:space-around"><button id="callCamBtn">📷</button><button id="callMic">🎤</button><button id="callEnd" style="background:#e5484d">📵 End</button></div>
+  <div style="display:flex;justify-content:space-around"><button id="callCamBtn">📷</button><button id="callMic">🎤</button><button id="callKey">🔑</button><button id="callEnd" style="background:#e5484d">📵 End</button></div>
 </div>
 <script>
 (function(){
@@ -1443,18 +1443,58 @@ function listen(){
   state('Sun raha hoon...'); try{ rec.start(); }catch(e){ rec=null; }
 }
 function hush(){ if(rec){ rec.onend=null; rec.abort(); rec=null; } }
+let actx=null, stopSpeech=null, barge=null, warned=false;
+const STOP=/رک|بس کرو|^بس$|چپ|بات سنو|सुनो|रुक|बस करो|\b(ruk|bas karo|chup|stop|baat suno)\b/i;
+function interrupt(){ if(stopSpeech) stopSpeech(); }
+function listenForStop(){
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR||muted||!speaking||barge) return;
+  barge=new SR(); barge.lang='ur-PK'; barge.interimResults=true; barge.continuous=true;
+  barge.onresult=e=>{ const t=Array.from(e.results).map(r=>r[0].transcript).join(' ').trim(); if(STOP.test(t)) interrupt(); };
+  barge.onend=()=>{ barge=null; if(speaking) setTimeout(listenForStop,300); };
+  try{ barge.start(); }catch(e){ barge=null; }
+}
+function hushBarge(){ if(barge){ barge.onend=null; barge.abort(); barge=null; } }
+async function geminiAudio(text, signal){
+  const key=localStorage.getItem('milkledger_geminiKey');
+  if(!key||!actx) return null;
+  const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:generateContent',{method:'POST',signal,
+    headers:{'Content-Type':'application/json','x-goog-api-key':key},
+    body:JSON.stringify({contents:[{role:'user',parts:[{text}]}],
+      generationConfig:{responseModalities:['AUDIO'],speechConfig:{voiceConfig:{prebuiltVoiceConfig:{voiceName:'Kore'}}}}})});
+  if(!r.ok) throw new Error('Gemini '+r.status);
+  const d=await r.json();
+  const bin=atob(d.candidates[0].content.parts.find(x=>x.inlineData).inlineData.data);
+  const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));
+  return await actx.decodeAudioData(bytes.buffer);
+}
 function say(text){
   log('Agent',text);
+  if(!on) return Promise.resolve();
+  hush(); speaking=true; $('agentTile').classList.add('talk'); state('Bol rahi hoon... (rokne ke liye yahan tap karein)');
   return new Promise(res=>{
-    if(!window.speechSynthesis||!on) return res();
-    hush(); speaking=true; $('agentTile').classList.add('talk'); state('Bol raha hoon...');
-    const u=new SpeechSynthesisUtterance(text);
-    const v=speechSynthesis.getVoices();
-    const voice=v.find(x=>/^ur/i.test(x.lang))||v.find(x=>/^hi/i.test(x.lang));
-    if(voice){ u.voice=voice; u.lang=voice.lang; } else u.lang='ur-PK';
-    let done=false; const end=()=>{ if(done) return; done=true; speaking=false; $('agentTile').classList.remove('talk'); res(); };
-    u.onend=end; u.onerror=end; setTimeout(end, 3000+text.length*120);
-    speechSynthesis.cancel(); speechSynthesis.speak(u);
+    let done=false, src=null, timer=null; const ctl=new AbortController();
+    const end=()=>{ if(done) return; done=true; clearTimeout(timer); ctl.abort(); hushBarge();
+      if(src){ try{ src.stop(); }catch(e){} } if(window.speechSynthesis) speechSynthesis.cancel();
+      stopSpeech=null; speaking=false; $('agentTile').classList.remove('talk'); res(); };
+    stopSpeech=end;
+    const phoneVoice=()=>{
+      if(done) return;
+      if(!window.speechSynthesis) return end();
+      const u=new SpeechSynthesisUtterance(text), v=speechSynthesis.getVoices();
+      const voice=v.find(x=>/^ur/i.test(x.lang))||v.find(x=>/^hi/i.test(x.lang));
+      if(voice){ u.voice=voice; u.lang=voice.lang; } else u.lang='ur-PK';
+      u.onend=end; u.onerror=end; timer=setTimeout(end,3000+text.length*120);
+      speechSynthesis.cancel(); speechSynthesis.speak(u); listenForStop();
+    };
+    geminiAudio(text, ctl.signal).then(buf=>{
+      if(done) return;
+      if(!buf) return phoneVoice();
+      src=actx.createBufferSource(); src.buffer=buf; src.connect(actx.destination);
+      src.onended=end; src.start(); listenForStop();
+    }).catch(e=>{ console.warn(e); if(done) return;
+      if(!warned){ warned=true; log('App','Google wali awaz nahi chali ('+e.message+'), phone ki awaz use ho rahi hai.'); }
+      phoneVoice(); });
   });
 }
 function ask(text){
@@ -1526,11 +1566,13 @@ async function run(name,a){
   if(!await ask(q)) return 'User said no. Nothing was changed.';
   const ok=await act(); render(); return ok?'Saved.':'Save failed.';
 }
+let model='claude-sonnet-5-6';
 async function api(){
   const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',
     headers:{'Content-Type':'application/json','x-api-key':apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
-    body:JSON.stringify({model:'claude-haiku-4-5-20251001',max_tokens:800,tools:TOOLS,messages:msgs,
-      system:'You are the voice assistant of a milk delivery business on a live call. Talk naturally like a helpful colleague, in simple Urdu written in Urdu script so it can be spoken aloud (if a Urdu voice is missing the user still reads it). Keep answers to one to three short sentences. Use only the data below; if something is not recorded, say so. Never claim something was saved unless a tool result says Saved. If a name matches more than one customer or is unclear, ask. The app itself asks for confirmation, so call the tool directly. Balance fields: previous = unpaid from earlier months, due = total still to pay, negative = advance. DATA: '+summary()})});
+    body:JSON.stringify({model,max_tokens:800,tools:TOOLS,messages:msgs,
+      system:'You are the voice assistant (a woman, use feminine Urdu verb forms for yourself) of a milk delivery business on a live call. Speak everyday Pakistani Urdu as people talk in Rawalpindi, written in Urdu script. Avoid Hindi words and bookish Urdu. Answer only what was asked, in one short sentence, two at most; give lists or detail only when asked. Use only the data below; if something is not recorded, say so. Never claim something was saved unless a tool result says Saved. If a name matches more than one customer or is unclear, ask. The app itself asks for confirmation, so call the tool directly. Balance fields: previous = unpaid from earlier months, due = total still to pay, negative = advance. DATA: '+summary()})});
+  if(!r.ok && (r.status===400||r.status===404) && model!=='claude-haiku-4-5-20251001'){ model='claude-haiku-4-5-20251001'; return api(); }
   if(!r.ok) throw new Error('API '+r.status);
   return r.json();
 }
@@ -1565,14 +1607,17 @@ async function camera(){
   try{ stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}}); if(!on){ camera(); return; } $('callCam').srcObject=stream; }catch(e){ stream=null; }
 }
 function endCall(){
-  on=false; hush(); if(window.speechSynthesis) speechSynthesis.cancel(); if(pending) pending(false);
+  on=false; hush(); interrupt(); if(pending) pending(false);
   if(stream) camera(); $('callScreen').classList.remove('show');
 }
 $('callStart').onclick=async()=>{
-  on=true; muted=false; busy=true; msgs=[]; $('callLog').innerHTML=''; $('callScreen').classList.add('show'); camera();
+  on=true; muted=false; busy=true; warned=false;
+  const AC=window.AudioContext||window.webkitAudioContext; if(AC){ actx=actx||new AC(); actx.resume(); } msgs=[]; $('callLog').innerHTML=''; $('callScreen').classList.add('show'); camera();
   await say('Assalam o alaikum. Batayein, kya poochna hai?'); busy=false; listen();
 };
 $('callEnd').onclick=endCall;
+$('agentTile').onclick=interrupt;
+$('callKey').onclick=()=>{ const k=prompt('Gemini API key yahan paste karein'); if(k&&k.trim()){ localStorage.setItem('milkledger_geminiKey',k.trim()); warned=false; log('App','Gemini key save ho gai.'); } };
 $('callCamBtn').onclick=camera;
 $('callMic').onclick=()=>{ muted=!muted; $('callMic').textContent=muted?'🔇':'🎤'; if(muted){ hush(); state('Mic band'); } else listen(); };
 const send=()=>{ const t=$('callText').value; $('callText').value=''; heard(t); };
